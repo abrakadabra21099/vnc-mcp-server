@@ -1,0 +1,17 @@
+[package]
+name = "vnc-mcp-server"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+description = "MCP stdio server for controlling a configured VNC/RFB session"
+license = "MIT"
+
+[[bin]]
+name = "vnc-mcp-server"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23"
+des = "0.9"
+png = "0.18"
+serde_json = "1"
