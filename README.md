@@ -72,3 +72,7 @@ MIT. See [LICENSE](LICENSE).
 ## Codex skills
 
 Reusable Windows desktop skills are documented in [skills/README.md](skills/README.md): screen unlock, Izhevsk time zone, desktop icons, and the English keyboard layout.
+
+## Screenshot variants
+
+`vnc_screenshot` captures a fresh frame and caches PNGs at original, half, and third size. A call without arguments captures a new frame and returns the third-size image. If details are unclear, request `{"variant":"half"}` from that cached frame; request `{"variant":"original"}` only if half size is still unclear. A request with a `variant` reuses the cached frame unless `{"refresh":true}` is set.
