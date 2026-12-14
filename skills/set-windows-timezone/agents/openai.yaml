@@ -1,0 +1,3 @@
+interface:
+  display_name: "Set Windows Time Zone"
+  short_description: "Set a requested Windows time zone over VNC"

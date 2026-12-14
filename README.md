@@ -71,7 +71,7 @@ MIT. See [LICENSE](LICENSE).
 
 ## Codex skills
 
-Reusable Windows desktop skills are documented in [skills/README.md](skills/README.md): screen unlock, Izhevsk time zone, desktop icons, and the English keyboard layout.
+Reusable Windows desktop skills are documented in [skills/README.md](skills/README.md): screen unlock, Windows time zones, desktop icons, and the English keyboard layout.
 
 ## Screenshot variants
 
