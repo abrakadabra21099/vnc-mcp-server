@@ -45,12 +45,13 @@ In your MCP client, configure the command as the absolute path to `target/releas
 
 ## Tools
 
-
 - `vnc_connect` and `vnc_disconnect`
 - `vnc_status`
-- `vnc_screenshot` (returns PNG)
-- `vnc_click` and `vnc_move_mouse`
+- `vnc_screenshot` (fresh frame by default; third-size image first, with half-size and original variants available)
+- `vnc_click`, `vnc_move_mouse`, and `vnc_scroll` (mouse-wheel scrolling with 1–20 steps)
 - `vnc_type_text` and `vnc_press_key` (supports key chords such as `Ctrl+Alt+Delete`)
+
+Screenshots are returned as standard MCP `image/png` blocks. Image-capable clients can display them directly without an external Base64 decoder. A fresh screenshot caches one frame and returns its third-size variant; request `variant: "half"` for the same frame if details are unclear, and `variant: "original"` only if the half-size image is still unclear. Set `refresh: true` when requesting a new frame with a specified variant. Each captured frame has a monotonically increasing `frame_id`.
 
 
 The server supports RFB security types `None` and `VNC Authentication`, plus the `Raw` framebuffer encoding and `DesktopSize` pseudo-encoding. When the server offers both authentication modes, a configured `VNC_PASSWORD` makes the server choose password authentication.

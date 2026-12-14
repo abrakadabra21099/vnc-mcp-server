@@ -14,6 +14,7 @@ const MAX_REASON_BYTES: usize = 4_096;
 const MAX_NAME_BYTES: usize = 1_048_576;
 const MAX_CLIPBOARD_BYTES: usize = 1_048_576;
 const MAX_FRAME_CAPTURE_ATTEMPTS: usize = 3;
+const MAX_SCROLL_STEPS: i64 = 20;
 
 type AppResult<T> = Result<T, String>;
 
@@ -525,6 +526,37 @@ impl VncClient {
         Ok(json!({ "ok": true, "x": x, "y": y }))
     }
 
+    fn scroll(&mut self, x: i64, y: i64, direction: &str, steps: i64) -> AppResult<Value> {
+        if !(1..=MAX_SCROLL_STEPS).contains(&steps) {
+            return Err(format!("steps must be between 1 and {MAX_SCROLL_STEPS}"));
+        }
+        let button_mask = match direction {
+            "up" => 1 << 3,
+            "down" => 1 << 4,
+            _ => return Err("direction must be 'up' or 'down'".to_owned()),
+        };
+        let (x, y) = self.coordinates(x, y)?;
+        self.screenshot_variants = None;
+        for _ in 0..steps {
+            // RFB maps wheel-up/down to pointer buttons 4 and 5.
+            let mut event = Vec::with_capacity(6);
+            append_pointer_event(&mut event, x, y, button_mask);
+            self.write_all(&event)?;
+            std::thread::sleep(Duration::from_millis(30));
+            event.clear();
+            append_pointer_event(&mut event, x, y, 0);
+            self.write_all(&event)?;
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        Ok(json!({
+            "ok": true,
+            "x": x,
+            "y": y,
+            "direction": direction,
+            "steps": steps,
+        }))
+    }
+
     fn coordinates(&mut self, x: i64, y: i64) -> AppResult<(u16, u16)> {
         if !self.connected() {
             self.connect()?;
@@ -804,6 +836,7 @@ fn tool_definitions() -> Value {
         {"name":"vnc_screenshot","description":"Capture a fresh VNC frame and cache its original, half-size, and third-size variants. PNG variants are encoded lazily when requested. Without arguments, return only the third-size image first. If details are unclear, request variant='half'; request variant='original' only if the half-size image is still unclear. A variant request returns the cached image from the same frame; set refresh=true to capture a new frame. Metadata includes a monotonically increasing frame_id.","inputSchema":{"type":"object","properties":{"variant":{"type":"string","enum":["third","half","original"],"description":"Return the third-size, half-size, or original image from the last captured frame. Defaults to third when omitted."},"refresh":{"type":"boolean","description":"Capture a new frame instead of returning a cached variant. Defaults to true when variant is omitted and false when a variant is specified."}},"additionalProperties":false}},
         {"name":"vnc_click","description":"Click at pixel coordinates. Button 1=left, 2=middle, 3=right.","inputSchema":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"button":{"type":"integer","default":1}},"required":["x","y"],"additionalProperties":false}},
         {"name":"vnc_move_mouse","description":"Move the pointer to pixel coordinates without clicking.","inputSchema":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false}},
+        {"name":"vnc_scroll","description":"Scroll the VNC view at pixel coordinates using the mouse wheel. Use direction 'up' or 'down'; steps defaults to 1 and is limited to 20.","inputSchema":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"direction":{"type":"string","enum":["up","down"]},"steps":{"type":"integer","default":1}},"required":["x","y","direction"],"additionalProperties":false}},
         {"name":"vnc_type_text","description":"Type text into the currently focused VNC window.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}},
         {"name":"vnc_press_key","description":"Press a key or chord such as Enter, F1, or Ctrl+Alt+Delete.","inputSchema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}},
         {"name":"vnc_disconnect","description":"Disconnect from the configured VNC server.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}
@@ -843,6 +876,21 @@ fn call_tool(client: &mut VncClient, name: &str, args: &Value) -> AppResult<Vec<
             let x = required_i64(args, "x")?;
             let y = required_i64(args, "y")?;
             Ok(vec![text_content(client.move_mouse(x, y)?)?])
+        }
+        "vnc_scroll" => {
+            let x = required_i64(args, "x")?;
+            let y = required_i64(args, "y")?;
+            let direction = args
+                .get("direction")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "direction must be a string".to_owned())?;
+            let steps = match args.get("steps") {
+                None => 1,
+                Some(value) => value
+                    .as_i64()
+                    .ok_or_else(|| "steps must be an integer".to_owned())?,
+            };
+            Ok(vec![text_content(client.scroll(x, y, direction, steps)?)?])
         }
         "vnc_type_text" => {
             let text = args
