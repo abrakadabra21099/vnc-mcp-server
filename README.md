@@ -75,4 +75,6 @@ Reusable Windows desktop skills are documented in [skills/README.md](skills/READ
 
 ## Screenshot variants
 
-`vnc_screenshot` captures a fresh frame and caches PNGs at original, half, and third size. A call without arguments captures a new frame and returns the third-size image. If details are unclear, request `{"variant":"half"}` from that cached frame; request `{"variant":"original"}` only if half size is still unclear. A request with a `variant` reuses the cached frame unless `{"refresh":true}` is set.
+`vnc_screenshot` captures a fresh frame and caches its original pixels. It returns the third-size image by default; PNG variants are encoded only when requested. If details are unclear, request `{"variant":"half"}` from that cached frame; request `{"variant":"original"}` only if half size is still unclear. A request with a `variant` reuses the cached frame unless `{"refresh":true}` is set.
+
+Each response includes a standard MCP `image` block (`mimeType: image/png`, with image bytes in Base64) and metadata containing a monotonically increasing `frame_id`. MCP clients that support image blocks can display the image directly without an external Python conversion. Incomplete RFB framebuffer updates are retried; the server does not return a frame that could contain pixels left over from an older image.

@@ -13,6 +13,7 @@ const MAX_TEXT_CHARS: usize = 4_000;
 const MAX_REASON_BYTES: usize = 4_096;
 const MAX_NAME_BYTES: usize = 1_048_576;
 const MAX_CLIPBOARD_BYTES: usize = 1_048_576;
+const MAX_FRAME_CAPTURE_ATTEMPTS: usize = 3;
 
 type AppResult<T> = Result<T, String>;
 
@@ -25,6 +26,7 @@ struct VncClient {
     width: u16,
     height: u16,
     framebuffer: Vec<u8>,
+    frame_id: u64,
     screenshot_variants: Option<ScreenshotVariants>,
 }
 
@@ -65,19 +67,104 @@ struct ScreenshotImage {
 }
 
 struct ScreenshotVariants {
-    original: ScreenshotImage,
-    half: ScreenshotImage,
-    third: ScreenshotImage,
+    frame_id: u64,
+    original: Option<ScreenshotImage>,
+    half: Option<ScreenshotImage>,
+    third: Option<ScreenshotImage>,
 }
 
 impl ScreenshotVariants {
-    fn get(&self, variant: ScreenshotVariant) -> &ScreenshotImage {
+    fn get(&self, variant: ScreenshotVariant) -> Option<&ScreenshotImage> {
         match variant {
-            ScreenshotVariant::Third => &self.third,
-            ScreenshotVariant::Half => &self.half,
-            ScreenshotVariant::Original => &self.original,
+            ScreenshotVariant::Third => self.third.as_ref(),
+            ScreenshotVariant::Half => self.half.as_ref(),
+            ScreenshotVariant::Original => self.original.as_ref(),
         }
     }
+
+    fn set(&mut self, variant: ScreenshotVariant, image: ScreenshotImage) {
+        match variant {
+            ScreenshotVariant::Third => self.third = Some(image),
+            ScreenshotVariant::Half => self.half = Some(image),
+            ScreenshotVariant::Original => self.original = Some(image),
+        }
+    }
+}
+
+struct FrameCoverage {
+    width: usize,
+    height: usize,
+    words_per_row: usize,
+    bits: Vec<u64>,
+}
+
+impl FrameCoverage {
+    fn new(width: u16, height: u16) -> AppResult<Self> {
+        let width = width as usize;
+        let height = height as usize;
+        let words_per_row = width.div_ceil(u64::BITS as usize);
+        let word_count = words_per_row
+            .checked_mul(height)
+            .ok_or_else(|| "frame coverage size overflow".to_owned())?;
+        Ok(Self {
+            width,
+            height,
+            words_per_row,
+            bits: vec![0; word_count],
+        })
+    }
+
+    fn mark_rect(&mut self, x: usize, y: usize, width: usize, height: usize) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let end_x = x + width;
+        for row in y..y + height {
+            let row_offset = row * self.words_per_row;
+            let first_word = x / u64::BITS as usize;
+            let last_word = (end_x - 1) / u64::BITS as usize;
+            for word_index in first_word..=last_word {
+                let word_start = word_index * u64::BITS as usize;
+                let start_bit = x.saturating_sub(word_start);
+                let end_bit = (end_x - word_start).min(u64::BITS as usize);
+                let mask = low_bits_mask(end_bit) & !low_bits_mask(start_bit);
+                self.bits[row_offset + word_index] |= mask;
+            }
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        for row in 0..self.height {
+            let row_offset = row * self.words_per_row;
+            for word_index in 0..self.words_per_row {
+                let covered_pixels =
+                    (self.width - word_index * u64::BITS as usize).min(u64::BITS as usize);
+                if self.bits[row_offset + word_index] != low_bits_mask(covered_pixels) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn low_bits_mask(bit_count: usize) -> u64 {
+    match bit_count {
+        0 => 0,
+        n if n >= u64::BITS as usize => u64::MAX,
+        n => (1_u64 << n) - 1,
+    }
+}
+
+fn append_pointer_event(events: &mut Vec<u8>, x: u16, y: u16, buttons: u8) {
+    events.extend_from_slice(&[5, buttons]);
+    events.extend_from_slice(&x.to_be_bytes());
+    events.extend_from_slice(&y.to_be_bytes());
+}
+
+fn append_key_event(events: &mut Vec<u8>, keysym: u32, down: bool) {
+    events.extend_from_slice(&[4, u8::from(down), 0, 0]);
+    events.extend_from_slice(&keysym.to_be_bytes());
 }
 
 impl VncClient {
@@ -106,6 +193,7 @@ impl VncClient {
             width: 0,
             height: 0,
             framebuffer: Vec::new(),
+            frame_id: 0,
             screenshot_variants: None,
         })
     }
@@ -135,6 +223,7 @@ impl VncClient {
             .ok_or_else(|| "VNC host resolved to no addresses".to_owned())?;
         let stream = TcpStream::connect_timeout(&socket_address, self.timeout)
             .map_err(|e| format!("Cannot connect to VNC server: {e}"))?;
+        stream.set_nodelay(true).map_err(io_error)?;
         stream
             .set_read_timeout(Some(self.timeout))
             .map_err(io_error)?;
@@ -255,57 +344,68 @@ impl VncClient {
         json!({ "connected": false })
     }
 
-    fn screenshot(
-        &mut self,
-        variant: ScreenshotVariant,
-        refresh: bool,
-    ) -> AppResult<(u16, u16, Vec<u8>, bool)> {
+    fn screenshot(&mut self, variant: ScreenshotVariant, refresh: bool) -> AppResult<(u64, bool)> {
         let captured_new_frame = refresh || self.screenshot_variants.is_none();
         if captured_new_frame {
             self.capture_screenshot()?;
-
-            let original_width = self.width;
-            let original_height = self.height;
-            let original_png = encode_png(original_width, original_height, &self.framebuffer)?;
-
-            let (half_width, half_height, half_rgb) =
-                downsample_rgb(original_width, original_height, &self.framebuffer, 2)?;
-            let half_png = encode_png(half_width, half_height, &half_rgb)?;
-
-            let (third_width, third_height, third_rgb) =
-                downsample_rgb(original_width, original_height, &self.framebuffer, 3)?;
-            let third_png = encode_png(third_width, third_height, &third_rgb)?;
-
+            self.frame_id = self.frame_id.wrapping_add(1);
             self.screenshot_variants = Some(ScreenshotVariants {
-                original: ScreenshotImage {
-                    width: original_width,
-                    height: original_height,
-                    png: original_png,
-                },
-                half: ScreenshotImage {
-                    width: half_width,
-                    height: half_height,
-                    png: half_png,
-                },
-                third: ScreenshotImage {
-                    width: third_width,
-                    height: third_height,
-                    png: third_png,
-                },
+                frame_id: self.frame_id,
+                original: None,
+                half: None,
+                third: None,
             });
         }
 
-        let image = self
+        let image_is_cached = self
             .screenshot_variants
             .as_ref()
             .expect("screenshot variants are initialized")
-            .get(variant);
-        Ok((
-            image.width,
-            image.height,
-            image.png.clone(),
-            captured_new_frame,
-        ))
+            .get(variant)
+            .is_some();
+        if !image_is_cached {
+            let width = self.width;
+            let height = self.height;
+            let image = match variant {
+                ScreenshotVariant::Original => ScreenshotImage {
+                    width,
+                    height,
+                    png: encode_png(width, height, &self.framebuffer)?,
+                },
+                ScreenshotVariant::Half | ScreenshotVariant::Third => {
+                    let factor = match variant {
+                        ScreenshotVariant::Half => 2,
+                        ScreenshotVariant::Third => 3,
+                        ScreenshotVariant::Original => unreachable!(),
+                    };
+                    let (scaled_width, scaled_height, scaled_rgb) =
+                        downsample_rgb(width, height, &self.framebuffer, factor)?;
+                    ScreenshotImage {
+                        width: scaled_width,
+                        height: scaled_height,
+                        png: encode_png(scaled_width, scaled_height, &scaled_rgb)?,
+                    }
+                }
+            };
+            self.screenshot_variants
+                .as_mut()
+                .expect("screenshot variants are initialized")
+                .set(variant, image);
+        }
+
+        let frame_id = self
+            .screenshot_variants
+            .as_ref()
+            .expect("screenshot variants are initialized")
+            .frame_id;
+        Ok((frame_id, captured_new_frame))
+    }
+
+    fn screenshot_image(&self, variant: ScreenshotVariant) -> &ScreenshotImage {
+        self.screenshot_variants
+            .as_ref()
+            .and_then(|variants| variants.get(variant))
+            .expect("requested screenshot variant is initialized")
     }
 
     fn capture_screenshot(&mut self) -> AppResult<()> {
@@ -313,76 +413,93 @@ impl VncClient {
             self.connect()?;
         }
         self.screenshot_variants = None;
-        let mut request = vec![3, 0]; // Non-incremental framebuffer update.
-        request.extend_from_slice(&0_u16.to_be_bytes());
-        request.extend_from_slice(&0_u16.to_be_bytes());
-        request.extend_from_slice(&self.width.to_be_bytes());
-        request.extend_from_slice(&self.height.to_be_bytes());
-        self.write_all(&request)?;
+        for attempt in 0..MAX_FRAME_CAPTURE_ATTEMPTS {
+            // Return the buffer only after this request covers every pixel.
+            let mut coverage = FrameCoverage::new(self.width, self.height)?;
+            let mut request = vec![3, 0]; // Non-incremental framebuffer update.
+            request.extend_from_slice(&0_u16.to_be_bytes());
+            request.extend_from_slice(&0_u16.to_be_bytes());
+            request.extend_from_slice(&self.width.to_be_bytes());
+            request.extend_from_slice(&self.height.to_be_bytes());
+            self.write_all(&request)?;
 
-        loop {
-            let message_type = self.read_exact(1)?[0];
-            match message_type {
-                0 => {
-                    self.read_exact(1)?; // padding
-                    let rect_count = read_u16(self)?;
-                    for _ in 0..rect_count {
-                        let header = self.read_exact(12)?;
-                        let x = u16::from_be_bytes([header[0], header[1]]) as usize;
-                        let y = u16::from_be_bytes([header[2], header[3]]) as usize;
-                        let width = u16::from_be_bytes([header[4], header[5]]) as usize;
-                        let height = u16::from_be_bytes([header[6], header[7]]) as usize;
-                        let encoding = i32::from_be_bytes(header[8..12].try_into().unwrap());
-                        if encoding == -223 {
-                            self.check_dimensions(width as u16, height as u16)?;
-                            self.width = width as u16;
-                            self.height = height as u16;
-                            self.framebuffer = vec![0; width * height * 3];
-                            continue;
+            loop {
+                let message_type = self.read_exact(1)?[0];
+                match message_type {
+                    0 => {
+                        self.read_exact(1)?; // padding
+                        let rect_count = read_u16(self)?;
+                        for _ in 0..rect_count {
+                            let header = self.read_exact(12)?;
+                            let x = u16::from_be_bytes([header[0], header[1]]) as usize;
+                            let y = u16::from_be_bytes([header[2], header[3]]) as usize;
+                            let width = u16::from_be_bytes([header[4], header[5]]) as usize;
+                            let height = u16::from_be_bytes([header[6], header[7]]) as usize;
+                            let encoding = i32::from_be_bytes(header[8..12].try_into().unwrap());
+                            if encoding == -223 {
+                                self.check_dimensions(width as u16, height as u16)?;
+                                self.width = width as u16;
+                                self.height = height as u16;
+                                self.framebuffer = vec![0; width * height * 3];
+                                coverage = FrameCoverage::new(self.width, self.height)?;
+                                continue;
+                            }
+                            if encoding != 0 {
+                                return Err(format!(
+                                    "VNC encoding {encoding} is unsupported; Raw is supported"
+                                ));
+                            }
+                            if x + width > self.width as usize
+                                || y + height > self.height as usize
+                                || width.saturating_mul(height) > MAX_PIXELS
+                            {
+                                return Err(
+                                    "VNC server sent an invalid framebuffer rectangle".to_owned()
+                                );
+                            }
+                            let pixel_count = width
+                                .checked_mul(height)
+                                .ok_or_else(|| "VNC rectangle size overflow".to_owned())?;
+                            let pixels = self.read_exact(pixel_count * 4)?;
+                            for row in 0..height {
+                                let src = row * width * 4;
+                                let dst = ((y + row) * self.width as usize + x) * 3;
+                                for col in 0..width {
+                                    let source = src + col * 4;
+                                    let target = dst + col * 3;
+                                    self.framebuffer[target] = pixels[source + 2];
+                                    self.framebuffer[target + 1] = pixels[source + 1];
+                                    self.framebuffer[target + 2] = pixels[source];
+                                }
+                            }
+                            coverage.mark_rect(x, y, width, height);
                         }
-                        if encoding != 0 {
+
+                        if coverage.is_complete() {
+                            return Ok(());
+                        }
+                        if attempt + 1 == MAX_FRAME_CAPTURE_ATTEMPTS {
                             return Err(format!(
-                                "VNC encoding {encoding} is unsupported; Raw is supported"
+                                "VNC server returned an incomplete framebuffer after {MAX_FRAME_CAPTURE_ATTEMPTS} full-frame requests"
                             ));
                         }
-                        if x + width > self.width as usize
-                            || y + height > self.height as usize
-                            || width.saturating_mul(height) > MAX_PIXELS
-                        {
-                            return Err(
-                                "VNC server sent an invalid framebuffer rectangle".to_owned()
-                            );
-                        }
-                        let pixel_count = width
-                            .checked_mul(height)
-                            .ok_or_else(|| "VNC rectangle size overflow".to_owned())?;
-                        let pixels = self.read_exact(pixel_count * 4)?;
-                        for row in 0..height {
-                            let src = row * width * 4;
-                            let dst = ((y + row) * self.width as usize + x) * 3;
-                            for col in 0..width {
-                                let source = src + col * 4;
-                                let target = dst + col * 3;
-                                self.framebuffer[target] = pixels[source + 2];
-                                self.framebuffer[target + 1] = pixels[source + 1];
-                                self.framebuffer[target + 2] = pixels[source];
-                            }
-                        }
+                        break;
                     }
-                    return Ok(());
-                }
-                2 => {} // Bell
-                3 => {
-                    self.read_exact(3)?;
-                    let size = read_u32(self)? as usize;
-                    if size > MAX_CLIPBOARD_BYTES {
-                        return Err("VNC clipboard message is too large".to_owned());
+                    2 => {} // Bell
+                    3 => {
+                        self.read_exact(3)?;
+                        let size = read_u32(self)? as usize;
+                        if size > MAX_CLIPBOARD_BYTES {
+                            return Err("VNC clipboard message is too large".to_owned());
+                        }
+                        self.read_exact(size)?;
                     }
-                    self.read_exact(size)?;
+                    other => return Err(format!("Unsupported VNC server message type {other}")),
                 }
-                other => return Err(format!("Unsupported VNC server message type {other}")),
             }
         }
+
+        unreachable!("frame capture loop always returns or reports failure")
     }
 
     fn click(&mut self, x: i64, y: i64, button: u8) -> AppResult<Value> {
@@ -392,15 +509,19 @@ impl VncClient {
         let (x, y) = self.coordinates(x, y)?;
         let mask = 1 << (button - 1);
         self.screenshot_variants = None;
-        self.pointer(x, y, mask)?;
-        self.pointer(x, y, 0)?;
+        let mut events = Vec::with_capacity(12);
+        append_pointer_event(&mut events, x, y, mask);
+        append_pointer_event(&mut events, x, y, 0);
+        self.write_all(&events)?;
         Ok(json!({ "ok": true, "x": x, "y": y, "button": button }))
     }
 
     fn move_mouse(&mut self, x: i64, y: i64) -> AppResult<Value> {
         let (x, y) = self.coordinates(x, y)?;
         self.screenshot_variants = None;
-        self.pointer(x, y, 0)?;
+        let mut event = Vec::with_capacity(6);
+        append_pointer_event(&mut event, x, y, 0);
+        self.write_all(&event)?;
         Ok(json!({ "ok": true, "x": x, "y": y }))
     }
 
@@ -418,21 +539,16 @@ impl VncClient {
         Ok((x as u16, y as u16))
     }
 
-    fn pointer(&mut self, x: u16, y: u16, buttons: u8) -> AppResult<()> {
-        let mut event = vec![5, buttons];
-        event.extend_from_slice(&x.to_be_bytes());
-        event.extend_from_slice(&y.to_be_bytes());
-        self.write_all(&event)
-    }
-
     fn type_text(&mut self, text: &str) -> AppResult<Value> {
-        if text.chars().count() > MAX_TEXT_CHARS {
+        let character_count = text.chars().count();
+        if character_count > MAX_TEXT_CHARS {
             return Err(format!("Text exceeds {MAX_TEXT_CHARS} characters"));
         }
         if !self.connected() {
             self.connect()?;
         }
         self.screenshot_variants = None;
+        let mut events = Vec::with_capacity(character_count * 16);
         for character in text.chars() {
             let codepoint = character as u32;
             let keysym = if codepoint <= 0xff {
@@ -440,10 +556,11 @@ impl VncClient {
             } else {
                 0x0100_0000 | codepoint
             };
-            self.key(keysym, true)?;
-            self.key(keysym, false)?;
+            append_key_event(&mut events, keysym, true);
+            append_key_event(&mut events, keysym, false);
         }
-        Ok(json!({ "ok": true, "characters": text.chars().count() }))
+        self.write_all(&events)?;
+        Ok(json!({ "ok": true, "characters": character_count }))
     }
 
     fn press_key(&mut self, name: &str) -> AppResult<Value> {
@@ -459,22 +576,18 @@ impl VncClient {
             self.connect()?;
         }
         self.screenshot_variants = None;
+        let mut events = Vec::with_capacity(keysyms.len() * 16);
         for keysym in &keysyms[..keysyms.len() - 1] {
-            self.key(*keysym, true)?;
+            append_key_event(&mut events, *keysym, true);
         }
         let key = *keysyms.last().unwrap();
-        self.key(key, true)?;
-        self.key(key, false)?;
+        append_key_event(&mut events, key, true);
+        append_key_event(&mut events, key, false);
         for keysym in keysyms[..keysyms.len() - 1].iter().rev() {
-            self.key(*keysym, false)?;
+            append_key_event(&mut events, *keysym, false);
         }
+        self.write_all(&events)?;
         Ok(json!({ "ok": true, "key": name }))
-    }
-
-    fn key(&mut self, keysym: u32, down: bool) -> AppResult<()> {
-        let mut event = vec![4, u8::from(down), 0, 0];
-        event.extend_from_slice(&keysym.to_be_bytes());
-        self.write_all(&event)
     }
 
     fn check_dimensions(&self, width: u16, height: u16) -> AppResult<()> {
@@ -688,7 +801,7 @@ fn tool_definitions() -> Value {
     json!([
         {"name":"vnc_connect","description":"Connect to the configured VNC server and return screen dimensions.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"vnc_status","description":"Show VNC connection state and screen dimensions.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"name":"vnc_screenshot","description":"Capture a fresh VNC frame and create/cache original, half-size, and third-size variants. Without arguments, return only the third-size image first. If details are unclear, request variant='half'; request variant='original' only if the half-size image is still unclear. A variant request returns the cached image from the same frame; set refresh=true to capture a new frame.","inputSchema":{"type":"object","properties":{"variant":{"type":"string","enum":["third","half","original"],"description":"Return the third-size, half-size, or original image from the last captured frame. Defaults to third when omitted."},"refresh":{"type":"boolean","description":"Capture a new frame instead of returning a cached variant. Defaults to true when variant is omitted and false when a variant is specified."}},"additionalProperties":false}},
+        {"name":"vnc_screenshot","description":"Capture a fresh VNC frame and cache its original, half-size, and third-size variants. PNG variants are encoded lazily when requested. Without arguments, return only the third-size image first. If details are unclear, request variant='half'; request variant='original' only if the half-size image is still unclear. A variant request returns the cached image from the same frame; set refresh=true to capture a new frame. Metadata includes a monotonically increasing frame_id.","inputSchema":{"type":"object","properties":{"variant":{"type":"string","enum":["third","half","original"],"description":"Return the third-size, half-size, or original image from the last captured frame. Defaults to third when omitted."},"refresh":{"type":"boolean","description":"Capture a new frame instead of returning a cached variant. Defaults to true when variant is omitted and false when a variant is specified."}},"additionalProperties":false}},
         {"name":"vnc_click","description":"Click at pixel coordinates. Button 1=left, 2=middle, 3=right.","inputSchema":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"button":{"type":"integer","default":1}},"required":["x","y"],"additionalProperties":false}},
         {"name":"vnc_move_mouse","description":"Move the pointer to pixel coordinates without clicking.","inputSchema":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false}},
         {"name":"vnc_type_text","description":"Type text into the currently focused VNC window.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}},
@@ -705,15 +818,17 @@ fn call_tool(client: &mut VncClient, name: &str, args: &Value) -> AppResult<Vec<
         "vnc_screenshot" => {
             let variant = ScreenshotVariant::parse(args)?;
             let refresh = optional_bool(args, "refresh")?.unwrap_or(args.get("variant").is_none());
-            let (width, height, image, captured_new_frame) = client.screenshot(variant, refresh)?;
+            let (frame_id, captured_new_frame) = client.screenshot(variant, refresh)?;
+            let image = client.screenshot_image(variant);
             Ok(vec![
                 text_content(json!({
                     "variant": variant.name(),
-                    "width": width,
-                    "height": height,
+                    "width": image.width,
+                    "height": image.height,
+                    "frame_id": frame_id,
                     "captured_new_frame": captured_new_frame,
                 }))?,
-                json!({"type":"image","data":base64::engine::general_purpose::STANDARD.encode(image),"mimeType":"image/png"}),
+                json!({"type":"image","data":base64::engine::general_purpose::STANDARD.encode(&image.png),"mimeType":"image/png"}),
             ])
         }
         "vnc_click" => {
